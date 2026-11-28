@@ -1,0 +1,4 @@
+# Python 3.11+. browser-use is pinned exactly: its 1.0 API changes between releases.
+browser-use==1.0.6
+playwright==1.65.2
+python-dotenv==1.2.4
