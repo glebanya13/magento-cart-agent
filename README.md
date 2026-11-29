@@ -20,28 +20,33 @@ URL and classifies the page itself.
                  probe (platform, Cloudflare) · ground-truth cart · checkout screenshot · results.json
 ```
 
-## Result on the six test shops
+## Results on 14 shops
 
-One run of `python magento_cart_agent.py --urls urls.txt` (headed Chromium, `openrouter:deepseek/deepseek-v4-flash`,
-macOS). The status is the script's own conclusion, not the agent's.
+One run over the six shops of the task and eight others (29 Nov 2026, `openrouter:deepseek/deepseek-v4-flash`, $0.16 in
+total). The status is the script's own conclusion.
 
-| # | Shop | Platform (script) | Status | What happened | Steps | Cost |
-|---|---|---|---|---|---|---|
-| 1 | rupp-onlineshop.de | magento | `checkout_captured` | Product "Felco 2 classic" added, `in_cart: true` (re-read by the script), checkout `/checkout/#shipping`, form found (`username`, `street[0..2]`, `postcode`), screenshot saved | 45 | $0.022 |
-| 2 | samenfest.de | unknown | `blocked_http` | HTTP 403 from nginx; the agent saw the 403 page and stopped after 7 steps | 7 | $0.002 |
-| 3 | schmuckshopping.de | magento | `checkout_captured` | "Holzkern Ohrringe Homecoming Lapislazuli" added and verified, form "Versandadresse" screenshotted | 42 | $0.025 |
-| 4 | senso-care.de | unknown | `unreachable` | `net::ERR_HTTP2_PROTOCOL_ERROR`: the server closes the connection; the agent was not started | — | — |
-| 5 | schoen-und-wieder.de | shopify | `platform_mismatch` | Shopify (`window.Shopify`, `cdn.shopify.com`). The agent added a product and even reached the Shopify checkout; `verify_magento_cart` honestly returned `found: false` | 41 | $0.019 |
-| 6 | semilac.de | unknown | `blocked_cloudflare` | Title "Nur einen Moment…", `cf_chl` challenge script, HTTP 403 from `Server: cloudflare`; recorded in 16 s, the agent was not started | — | — |
+| Shop | Platform | Status | Items in cart | Steps |
+|---|---|---|---|---|
+| rupp-onlineshop.de | magento | `checkout_captured` | 1 | 26 |
+| schmuckshopping.de | magento | `cart_verified` (see below) | 1 | 31 |
+| raumluft-shop.de | magento | `checkout_captured` | 1 | 42 |
+| nutrimmun.de | magento | `checkout_captured` | 2 | 35 |
+| gartenmoebel.de | magento (Hyvä) | `checkout_captured` | 2 | 34 |
+| lampenwelt.de | magento (Hyvä) | `checkout_captured` | 1 | 57 |
+| schoen-und-wieder.de | shopify | `platform_mismatch` | - | 19 |
+| ankerkraut.de | shopify | `platform_mismatch` | - | 17 |
+| baroloandchampagne.com | shopware | `platform_mismatch` | - | 51 |
+| saegenspezi.de | jtl | `platform_mismatch` | - | 44 |
+| semilac.de | unknown | `blocked_cloudflare` | - | not run |
+| weltbild.de | unknown | `blocked_cloudflare` | - | not run |
+| samenfest.de | unknown | `blocked_http` (nginx 403) | - | 9 |
+| senso-care.de | unknown | `unreachable` | - | not run |
 
-**Total:** about $0.07 for the six shops.
-
-**Shops 2 and 4 are blocked by IP, not by the code.** From the machine these runs were made on (behind a VPN), plain
-`curl` gets the same nginx 403 from samenfest.de and an empty reply (the connection is closed) from senso-care.de.
-From another network they may open normally. Either way the script records the reason and goes on to the next URL.
-
-The screenshots show the empty shipping-address form with the product in the order summary. Nothing was filled in.
-
+- **schmuckshopping.de:** the agent reached the form, but the shop's loading mask hung over it, so the script refused the
+  screenshot. After this run a single reload for that case was added; it is covered by a test, not by another full run.
+- **Two items:** the agent sometimes clicks "Add to Cart" twice, although the prompt asks for exactly one.
+- **samenfest.de and senso-care.de** do not open from this machine with `curl` either. The cause was not established.
+- An LLM agent is not deterministic: products, steps and occasionally the outcome differ between runs.
 
 ## Quick start
 
@@ -210,7 +215,7 @@ For every URL:
    - **What it does.** It opens the URL in a Playwright tab of the same browser and reads the HTTP status, the
      `Server` header, the final URL after redirects, cookies and the page signals.
    - **Cloudflare.** Markers: the titles "Just a moment…" / "Attention Required", `#challenge-form` /
-     `#challenge-running`, `cf_chl` scripts, Cloudflare error pages, 403/503 with `Server: cloudflare`. A JS
+     `#challenge-running`, challenge scripts (not the `jsd` script that Cloudflare adds to open pages), Cloudflare error pages, 403/503 with `Server: cloudflare`. A JS
      challenge that clears itself is given 15 s. A `__cf_bm` / `cf_clearance` cookie alone is recorded as a marker
      but does not count as *blocked*: many shops are behind Cloudflare without a challenge.
    - **Blocked or unreachable.** If the site is still blocked, the URL is recorded as `blocked_cloudflare` and the
@@ -222,13 +227,18 @@ For every URL:
      BigCommerce.
 2. **Agent run** with `--max-steps` (default 60) and `--timeout` (default 900 s). One URL's exception is recorded
    and the next URL runs.
-3. **Ground truth.** After the run the script reads the cart itself, independent of the agent's verdict, and
+   A run that ends with a model error (timeout) is repeated once. A browser that was closed is launched again for the
+   next URL.
+3. **Ground truth.** If `mage-cache-storage` is empty, the Magento server is asked too (`/customer/section/load`): Hyvä
+   clears the storage on checkout. After the run the script reads the cart itself, independent of the agent's verdict, and
    re-detects the platform on all pages of the site. A Cloudflare challenge that appeared during the run is
    recorded too.
 4. **Screenshot.** Only after a verified cart. The script (not the agent):
    - takes the checkout page of the current site: a URL with `checkout` / `onepage` / `kasse` / `cassa`, but not
      the cart page itself;
-   - waits up to 20 s for visible address inputs (Magento renders the form with knockout after a spinner);
+   - waits up to 20 s for visible address inputs (an e-mail box alone does not count);
+   - accepts a consent banner that is still open, and takes no screenshot while an overlay covers the form (one reload
+     if a loading mask hangs);
    - saves a full-page `page.screenshot()` to `checkout_screenshots/<NN>_<domain>.png`.
 5. **Status**, decided from what the script saw:
 
@@ -241,6 +251,7 @@ For every URL:
 | `platform_mismatch` | Not Magento (Shopify, WooCommerce, ...): no `mage-cache-storage`, which is expected there and not a failed add |
 | `blocked_cloudflare` | Cloudflare challenge; the agent was not run |
 | `unreachable` | The site did not load |
+| `browser_closed` | The browser window was closed during this URL; the next one runs in a new browser |
 | `error` | The script crashed on this URL (the batch continues) |
 
 `--stop-on-success` stops after the first verified cart; by default all URLs are processed.
@@ -289,7 +300,7 @@ pytest                    # unit + browser tests, no LLM, no internet
 | `tests/test_unit.py` | URL normalization and the input file, site scoping (`www.`, subdomains, look-alike domains), proxy / viewport / cookie parsing, `.env` loaded before the defaults, LLM choice (DeepSeek first, OpenRouter fallback), cart normalization and `in_cart` rules, platform and Cloudflare markers, status rules, the task prompt (5 steps, the tool call rule, the same text for every URL), the tool is registered |
 | `tests/test_browser.py` | A local test shop (`127.0.0.1` and `localhost` = two sites). Checked: the CDP port answers and `navigator.webdriver` is hidden; Browser-Use attaches to our browser, sees our tab, and our Chromium survives its `stop()`; `verify_magento_cart` before (`found: false`) and after "Add to Cart" (`in_cart: true`, the item); the previous site's cart does not leak; the probe flags a Cloudflare challenge (title, `#challenge-form`, 403 + `Server: cloudflare`) and tells Shopify from Magento; an unreachable domain; the checkout screenshot finds the address form and ignores another site's checkout |
 
-`pytest`: **53 passed** (45 unit, 8 browser).
+`pytest`: **64 passed** (47 unit, 17 browser).
 
 ## 10. Acceptance checklist
 
@@ -299,12 +310,12 @@ pytest                    # unit + browser tests, no LLM, no internet
 | A bare domain in `urls.txt` is normalized to `https://` | `urls.txt` holds bare domains; unit tests |
 | `verify_magento_cart` reads `mage-cache-storage` and returns correct `in_cart` / `summary_count` | Test shop: `found: false` before, `in_cart: true`, `summary_count: 1` and the item after "Add to Cart"; live: `in_cart: true` on rupp and schmuckshopping |
 | The script re-reads the cart itself and does not trust the agent | `read_cart()` after every run decides the status; the agent's verdict is kept separately as `agent_report` |
-| On a real Magento shop the agent adds a product and `in_cart` becomes `true` | rupp-onlineshop.de and schmuckshopping.de |
+| On a real Magento shop the agent adds a product and `in_cart` becomes `true` | All six Magento shops above |
 | The agent dismisses consent/cookie overlays (preferring "Accept all" / "Alle akzeptieren") | Step 2 of the prompt; on rupp the agent clicked "Alle akzeptieren" before "Zur Kasse" |
-| After the cart, the agent goes to checkout and stops on the shipping form without filling it | Both Magento screenshots show the empty form |
-| A screenshot of the checkout form is saved to `checkout_screenshots/` and referenced in the results | `01_rupp-onlineshop.de.png`, `03_schmuckshopping.de.png`; `screenshot` field |
+| After the cart, the agent goes to checkout and stops on the shipping form without filling it | The five screenshots were looked at: the form is empty, no order was placed |
+| A screenshot of the checkout form is saved to `checkout_screenshots/` and referenced in the results | Five shops; `screenshot` field |
 | A Cloudflare-protected URL is detected and recorded as blocked, with the markers, without looping | semilac.de: `blocked_cloudflare` in 16 s with three markers; test shop: title, `#challenge-form`, 403 + `Server: cloudflare` |
 | A non-Magento shop is detected and recorded with its platform; a missing `mage-cache-storage` is a mismatch, not a cart failure | schoen-und-wieder.de: `shopify`, `platform_mismatch` |
-| All URLs by default; `--stop-on-success` stops after the first success | Default run processed 6/6; the flag is checked after every URL |
-| The DeepSeek key is read from `DEEPSEEK_API_KEY` / `.env` and never committed | `.env.example` has empty keys; `.env` is in `.gitignore`; unit test: `.env` loaded before the defaults |
+| All URLs by default; `--stop-on-success` stops after the first success | The run processed 14/14; the flag is checked after every URL (not run live) |
+| The DeepSeek key is read from `DEEPSEEK_API_KEY` / `.env` and never committed | `.env.example` has empty keys; `.env` is in `.gitignore`; unit test: `.env` loaded before the defaults. Not run against api.deepseek.com: the runs used OpenRouter |
 | Works after `pip install -r requirements.txt`, using the installed Chrome/Edge via `--channel` if needed | Fresh venv on Python 3.12; `--channel chrome` checked with the installed Google Chrome (probe of schmuckshopping.de: HTTP 200, Magento) |

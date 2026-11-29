@@ -191,6 +191,7 @@ def test_detect_cloudflare(kwargs, blocked):
     ((False, 'shopify', {'in_cart': False, 'found': False}, None, []), 'platform_mismatch'),
     ((False, 'unknown', {'in_cart': False, 'found': False}, None, []), 'not_added'),
     ((True, 'unknown', {'in_cart': False, 'found': False}, None, []), 'blocked_cloudflare'),
+    ((True, 'magento', {'in_cart': True, 'found': True}, None, []), 'cart_verified'),
 ])
 def test_classify(args, status):
     assert m.classify(*args) == status

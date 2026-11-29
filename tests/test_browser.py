@@ -152,6 +152,90 @@ def test_checkout_screenshot(tmp_path, shop):
 
     shot, url, fields = _run(_with_browser(tmp_path, body))
     assert shot and url.startswith(shop['a'] + '/checkout/')
-    assert {'postcode', 'username', 'street[0]'} <= set(fields)       # the e-mail input is name="username"
+    assert set(fields) == {'postcode', 'street[0]'}
     with open(shot, 'rb') as f:
         assert f.read(8) == b'\x89PNG\r\n\x1a\n'
+
+
+@pytest.mark.parametrize('path', ['/cf-open', '/cf-clears'])
+def test_open_site_behind_cloudflare_is_not_blocked(tmp_path, shop, path):
+    async def body(context, port):
+        return await m.probe(context, shop['a'] + path)
+
+    i = _run(_with_browser(tmp_path, body))
+    assert m.detect_cloudflare(i['signals'], i['status'], i['server'], i['cookies'])[0] is False
+    assert i['status'] == 200 and m.detect_platform(i['signals'])[0] == 'magento'
+
+
+def test_run_survives_a_browser_closed_mid_run(tmp_path, shop, monkeypatch):
+    """The window is closed during URL 1: that URL is browser_closed, URL 2 runs in a relaunched browser."""
+    seen = []
+
+    async def fake(index, url, context, browser, tools, llm, args):
+        seen.append(m.STATE['cdp_url'])
+        page = await context.new_page()
+        await page.goto(url)
+        if index == 1:
+            cdp = await context.new_cdp_session(page)
+            await cdp.send('Browser.close')
+            await asyncio.sleep(1)
+        await m._cdp_pages()
+        return {'index': index, 'url': url, 'status': 'ok', 'cart': None}
+
+    monkeypatch.setattr(m, 'process_url', fake)
+    urls = tmp_path / 'u.txt'
+    urls.write_text(f"{shop['a']}/magento/product\n{shop['b']}/magento/product\n")
+    out = tmp_path / 'r.json'
+    args = _args(tmp_path, '--urls', str(urls), '--output', str(out), '--model', 'deepseek:deepseek-flash')
+    assert asyncio.run(asyncio.wait_for(m.run(args), 60)) == 0
+    assert [r['status'] for r in json.loads(out.read_text())['results']] == ['browser_closed', 'ok']
+    assert seen[0] != seen[1]
+
+
+@pytest.mark.parametrize('path', ['/checkout/cart/', '/checkout/newsletter', '/checkout/covered', None])
+def test_no_screenshot_without_this_shops_address_form(tmp_path, shop, path, monkeypatch):
+    """The cart page, a checkout page with only a newsletter e-mail, or only another shop's checkout."""
+    async def body(context, port):
+        other = await context.new_page()
+        await other.goto(shop['b'] + '/checkout/')
+        if path:
+            page = await context.new_page()
+            await page.goto(shop['a'] + path)
+        return await m.screenshot_checkout([shop['a']], tmp_path / 'x.png')
+
+    monkeypatch.setattr(m, 'COVERED_WAIT_S', 4)
+    shot, _, fields = _run(_with_browser(tmp_path, body))
+    assert shot is None and fields == [] and not (tmp_path / 'x.png').exists()
+
+
+def test_server_cart_when_the_theme_cleared_the_storage(tmp_path, shop):
+    async def body(context, port):
+        page = await context.new_page()
+        await page.goto(shop['a'] + '/magento/empty')
+        return await m.read_cart([shop['a']]), await m.read_server_cart([shop['a']])
+
+    local, server = _run(_with_browser(tmp_path, body))
+    assert local['found'] and not local['in_cart']
+    assert server['in_cart'] and server['items'][0]['product_name'] == 'Rose Tee'
+
+
+def test_consent_banner_is_accepted_before_the_screenshot(tmp_path, shop):
+    async def body(context, port):
+        page = await context.new_page()
+        await page.goto(shop['a'] + '/checkout/consent')
+        shot = await m.screenshot_checkout([shop['a']], tmp_path / 'x.png')
+        return shot, await page.locator('#u').count()
+
+    (shot, _, fields), banners = _run(_with_browser(tmp_path, body))
+    assert shot and fields == ['postcode'] and banners == 0
+
+
+def test_hanging_loading_mask_is_cured_by_one_reload(tmp_path, shop, monkeypatch):
+    monkeypatch.setattr(m, 'COVERED_WAIT_S', 4)
+
+    async def body(context, port):
+        page = await context.new_page()
+        await page.goto(shop['a'] + '/checkout/stuck')
+        return await m.screenshot_checkout([shop['a']], tmp_path / 'x.png')
+
+    assert _run(_with_browser(tmp_path, body))[0]

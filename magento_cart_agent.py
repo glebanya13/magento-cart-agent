@@ -63,6 +63,7 @@ DEFAULT_LOCALE = 'de-DE'
 PROBE_TIMEOUT_S = 45            # first navigation of the probe
 CHALLENGE_WAIT_S = 15           # a Cloudflare JS challenge usually clears itself within a few seconds
 CDP_READY_TIMEOUT_S = 30
+COVERED_WAIT_S = 20             # for overlays / loading masks over the address form
 
 # Provider -> (environment variable with the key, Pydantic AI model string prefix, default model)
 PROVIDERS = {
@@ -77,7 +78,7 @@ AUTO_ORDER = ('deepseek', 'openrouter', 'openai', 'anthropic', 'google')
 CHECKOUT_URL = re.compile(r'checkout|onepage|kasse|cassa', re.I)
 CHECKOUT_FORM_SELECTOR = (
 	'input[name="postcode"], input[name*="postcode" i], input[name*="zip" i], input[autocomplete="postal-code"], '
-	'#customer-email, input[type="email"], input[name="street[0]"], input[name*="street" i]'
+	'input[name*="street" i], input[autocomplete="address-line1"]'  # not e-mail: that may be the newsletter box
 )
 
 # Read the Magento customer-data cart. Magento keeps it in localStorage['mage-cache-storage'] as JSON; its `cart`
@@ -90,6 +91,14 @@ CART_JS = """(() => {
   try { data = JSON.parse(raw); } catch (e) { return { found: true, cart: null, error: 'mage-cache-storage is not JSON' }; }
   return { found: true, cart: (data && data.cart) ? data.cart : null };
 })()"""
+
+# The server's own cart (Magento customer sections). Some themes (Hyvae) clear mage-cache-storage on the checkout page.
+SERVER_CART_JS = """async () => {
+  const r = await fetch('/customer/section/load/?sections=cart&force_new_section_timestamp=false',
+    { headers: { 'X-Requested-With': 'XMLHttpRequest' }, signal: AbortSignal.timeout(15000) });
+  const data = r.ok ? await r.json() : null;
+  return { found: !!(data && data.cart), cart: (data && data.cart) || null };
+}"""
 
 # Platform and anti-bot signals of the current document (read by the script, not by the agent).
 SIGNALS_JS = r"""(() => {
@@ -105,7 +114,8 @@ SIGNALS_JS = r"""(() => {
     ls_keys: lsKeys.slice(0, 200),
     challenge: {
       form: !!document.querySelector('#challenge-form, #challenge-running, #challenge-stage, #cf-challenge-running'),
-      cf_chl: has(/cf_chl_|cf-chl-|\/cdn-cgi\/challenge-platform\//),
+      // Not challenge-platform/scripts/jsd: Cloudflare injects that one into normal, open pages too.
+      cf_chl: has(/_cf_chl_opt|cf-chl-widget|\/cdn-cgi\/challenge-platform\/\w+\/\w+\/orchestrate\//),
       cf_error_page: !!document.querySelector('#cf-error-details, .cf-error-overview, #cf-wrapper'),
       ray_id: has(/Cloudflare Ray ID|cf-ray/i),
     },
@@ -433,9 +443,18 @@ Working rules (each step is one model request, the budget is limited):
   wait_for_load, time, json, ...): overwriting one breaks it for the rest of the run.
 - Do several things in one python call (dismiss overlay + find product links + read the page), and check the
   result in the same call.
+- NEVER place an order: do not click "Kauf abschließen" / "Jetzt kaufen" / "Zahlungspflichtig bestellen" / "Place
+  order" / express-payment buttons. Some shops show them on the same page as the address form. Enter no personal data.
+- Add exactly one item. Before clicking "Add to Cart" again, call verify_magento_cart: the first click may have worked.
 - Prefer goto_url(product_url) for links you have read from the page over clicking tiny coordinates.
 
 Finish with the structured report. Be honest: cart_verified is true only when verify_magento_cart said in_cart true.
+"""
+
+
+RESUME_NOTE = """
+NOTE: an earlier attempt on this shop was interrupted. Open the start URL, then call verify_magento_cart first: if an
+item is already in the cart, do not add another one, go straight to step 5.
 """
 
 
@@ -469,10 +488,10 @@ def classify(blocked: bool, platform: str, cart: dict, screenshot: str | None, f
 	"""Per-URL status from what the script observed itself (not from the agent's words)."""
 	if load_error:
 		return 'unreachable'
+	if cart.get('in_cart'):  # a verified cart outranks a challenge seen along the way
+		return 'checkout_captured' if screenshot and form_fields else 'cart_verified'
 	if blocked:
 		return 'blocked_cloudflare'
-	if cart.get('in_cart'):
-		return 'checkout_captured' if screenshot and form_fields else 'cart_verified'
 	known = platform and not platform.startswith('unknown')
 	if known and platform != 'magento' and not cart.get('found'):
 		return 'platform_mismatch'
@@ -521,6 +540,22 @@ async def read_cart(sites: list[str] | None = None) -> dict:
 			continue
 		per_page.append((page.url, summarize_cart(raw)))
 	return merge_carts(per_page)
+
+
+async def read_server_cart(sites: list[str] | None = None) -> dict:
+	"""Second source for the script's final check: ask the Magento server what is in this session's cart."""
+	sites = sites or _scope()
+	for page in reversed(await _cdp_pages()):
+		if not page.url.startswith('http') or not same_site(page.url, sites):
+			continue
+		try:
+			cart = summarize_cart(await asyncio.wait_for(page.evaluate(SERVER_CART_JS), 20))
+		except Exception as e:  # noqa: BLE001 - not Magento, or no JSON
+			log.debug('server cart failed on %s: %s', page.url, e)
+			continue
+		if cart['found']:
+			return {**cart, 'page_url': page.url}
+	return summarize_cart(None)
 
 
 async def read_signals(sites: list[str]) -> list[dict]:
@@ -628,11 +663,16 @@ async def probe(context, url: str) -> dict:
 	page = await context.new_page()
 	out: dict[str, Any] = {'url': url, 'final_url': url, 'status': None, 'server': None, 'error': None,
 						   'signals': None}
+
+	def on_response(resp):
+		# Every main-frame document, not only the first: a challenge that clears itself goes 403 -> 200.
+		if resp.request.is_navigation_request() and resp.frame == page.main_frame:
+			out['status'], out['server'] = resp.status, resp.headers.get('server')
+
+	page.on('response', on_response)
 	try:
 		try:
-			resp = await page.goto(url, wait_until='domcontentloaded', timeout=PROBE_TIMEOUT_S * 1000)
-			if resp is not None:
-				out['status'], out['server'] = resp.status, resp.headers.get('server')
+			await page.goto(url, wait_until='domcontentloaded', timeout=PROBE_TIMEOUT_S * 1000)
 		except Exception as e:  # noqa: BLE001 - DNS, TLS, timeout
 			out['error'] = f'{type(e).__name__}: {str(e).splitlines()[0]}'
 		deadline = time.monotonic() + CHALLENGE_WAIT_S
@@ -662,10 +702,41 @@ async def find_checkout_page(sites: list[str]):
 	"""The page whose URL looks like a checkout, on the current site; the last one opened wins."""
 	pages = [p for p in await _cdp_pages() if p.url.startswith('http') and CHECKOUT_URL.search(p.url)]
 	current = [p for p in pages if same_site(p.url, sites)]
-	candidates = current or pages
 	# The cart page itself (/checkout/cart/) is not the shipping form; prefer real checkout steps.
-	steps = [p for p in candidates if not re.search(r'/checkout/cart/?(\?|#|$)', p.url)]
-	return (steps or candidates or [None])[-1]
+	steps = [p for p in current if not re.search(r'/checkout/cart(/|\?|#|$)', p.url)]
+	return steps[-1] if steps else None
+
+
+ACCEPT_ALL = re.compile(r'^\s*(alle[s]?\s+(cookies\s+)?(akzeptieren|zulassen|annehmen)|(cookies\s+)?akzeptieren|'
+						r'accept\s+all(\s+cookies)?|allow\s+all(\s+cookies)?)\s*$', re.I)
+
+# Is an address input hidden behind a banner? Walks open shadow roots through the hit element's host.
+COVERED_JS = """(sel) => {
+  const e = [...document.querySelectorAll(sel)].find(e => e.offsetWidth && e.offsetHeight);
+  if (!e) return false;
+  e.scrollIntoView({ block: 'center' });
+  const r = e.getBoundingClientRect();
+  const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  const ok = !hit || hit === e || hit.contains(e) || (e.labels && [...e.labels].some(l => l.contains(hit)));
+  return ok ? false : `${hit.tagName}#${hit.id}.${hit.className}`.slice(0, 120);
+}"""
+
+
+async def accept_consent(page, wait_s: float = 4) -> bool:
+	"""Click a visible "Accept all" button (Playwright looks into open shadow roots, e.g. Usercentrics)."""
+	deadline = time.monotonic() + wait_s
+	while time.monotonic() < deadline:
+		try:
+			buttons = page.get_by_role('button', name=ACCEPT_ALL)
+			for i in range(await buttons.count()):
+				if await buttons.nth(i).is_visible():
+					await buttons.nth(i).click(timeout=3000)
+					await asyncio.sleep(1)
+					return True
+		except Exception as e:  # noqa: BLE001
+			log.debug('consent: %s', e)
+		await asyncio.sleep(0.5)
+	return False
 
 
 async def screenshot_checkout(sites: list[str], path: Path) -> tuple[str | None, str | None, list[str]]:
@@ -687,14 +758,40 @@ async def screenshot_checkout(sites: list[str], path: Path) -> tuple[str | None,
 		if fields:
 			break
 		await asyncio.sleep(1)
+	if not fields:
+		return None, page.url, []  # a checkout page without an address form is not what we are after
+	try:  # Magento's loading overlay
+		await page.wait_for_function("""() => ![...document.querySelectorAll('.loading-mask')]
+			.some(e => e.offsetWidth && getComputedStyle(e).display !== 'none')""", timeout=10000)
+	except Exception:  # noqa: BLE001
+		pass
+	await accept_consent(page)
+	covered: Any = True
+	deadline = time.monotonic() + COVERED_WAIT_S  # a loading mask comes and goes after the banner is closed
+	reloaded = False
+	while time.monotonic() < deadline:
+		try:
+			covered = await page.evaluate(COVERED_JS, CHECKOUT_FORM_SELECTOR)
+		except Exception as e:  # noqa: BLE001 - the page reloaded
+			covered = str(e)
+		if not covered:
+			break
+		await accept_consent(page, 1)
+		if not reloaded and time.monotonic() > deadline - COVERED_WAIT_S / 2:
+			reloaded = True  # a loader that hangs: one reload (the cart is on the server), then a full wait again
+			log.info('form covered by %s, reloading the checkout once', covered)
+			try:
+				await page.reload(wait_until='domcontentloaded', timeout=30000)
+			except Exception as e:  # noqa: BLE001
+				log.debug('reload: %s', e)
+			deadline = time.monotonic() + COVERED_WAIT_S
+	if covered:
+		log.warning('the address form on %s is covered by %s; no screenshot', page.url, covered)
+		return None, page.url, []
 	path.parent.mkdir(parents=True, exist_ok=True)
 	try:
-		if fields:
-			first = page.locator(CHECKOUT_FORM_SELECTOR).first
-			try:
-				await first.scroll_into_view_if_needed(timeout=3000)
-			except Exception:  # noqa: BLE001
-				pass
+		await page.evaluate('window.scrollTo(0, 0)')  # a sticky header would lie across the form
+		await asyncio.sleep(1)
 		await page.screenshot(path=str(path), full_page=True, timeout=30000)
 	except Exception as e:  # noqa: BLE001
 		log.warning('screenshot failed on %s: %s', page.url, e)
@@ -755,23 +852,34 @@ async def process_url(index: int, url: str, context, browser, tools, llm: str, a
 					  error='Cloudflare challenge: ' + '; '.join(cf_markers))
 	else:
 		result = None
+		steps, cost = 0, 0.0
 		try:
-			agent = Agent(task=build_task(info['final_url']), llm=llm, browser=browser, tools=tools,
-						  output_model_schema=AgentReport, use_vision=False, judge=False)
-			result = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
+			for attempt in (1, 2):
+				task = build_task(info['final_url']) + (RESUME_NOTE if attempt == 2 else '')
+				agent = Agent(task=task, llm=llm, browser=browser, tools=tools,
+							  output_model_schema=AgentReport, use_vision=False, judge=False)
+				result = await agent.run(max_steps=args.max_steps, timeout=args.timeout)
+				steps, cost = steps + (result.steps or 0), cost + (result.cost_usd or 0)
+				if result.status != 'error':
+					break
+				log.warning('[%d] agent run %d ended with an error: %s', index, attempt, result.error)
 		except Exception as e:  # noqa: BLE001 - one URL's failure must not stop the batch
 			record['error'] = f'{type(e).__name__}: {str(e).splitlines()[0] if str(e) else e!r}'
 			log.error('[%d] agent failed: %s', index, record['error'])
 		if result is not None:
 			report, text = _report_dict(result)
 			record.update(agent_status=result.status, agent_success=result.is_successful(), final_result=text,
-						  agent_report=report, steps=result.steps, cost_usd=result.cost_usd,
+						  agent_report=report, steps=steps, cost_usd=round(cost, 6),
 						  error=record['error'] or result.error)
 
 		# Ground truth, independent of what the agent said.
 		pages = [p.url for p in await _cdp_pages() if p.url.startswith('http')]
 		STATE['sites'] = sorted(set(STATE['sites']) | {p for p in pages if same_site(p, STATE['sites'])})
-		cart = await read_cart()
+		cart = {**await read_cart(), 'source': 'mage-cache-storage'}
+		if cart['found'] and not cart['in_cart']:
+			server = await read_server_cart()
+			if server['in_cart']:
+				cart = {**cart, **server, 'source': '/customer/section/load'}
 		signals = await read_signals(STATE['sites'])
 		if signals:
 			found_any = cart['found']
@@ -814,10 +922,80 @@ def write_results(path: str | Path, records: list[dict], meta: dict) -> None:
 	os.replace(tmp, path)
 
 
-async def run(args) -> int:
-	from browser_use import Browser
-	from playwright.async_api import async_playwright
+class BrowserSession:
+	"""Our Chromium + the Browser-Use handle on it. restart() brings both back when the browser died or its window
+	was closed mid-run, so the remaining URLs still run (same profile: cookies survive)."""
 
+	def __init__(self, args):
+		self.args = args
+		self.temp_profile = None
+		self.profile_dir = args.profile_dir
+		if not self.profile_dir:
+			self.temp_profile = self.profile_dir = tempfile.mkdtemp(prefix='magento-agent-profile-')
+		self.pw = self.context = self.browser = None
+		self.closed = False
+
+	async def start(self):
+		from browser_use import Browser
+		from playwright.async_api import async_playwright
+
+		if self.pw is None:
+			self.pw = await async_playwright().start()
+		port = self.args.cdp_port or free_port()
+		self.closed = False
+		self.context = await launch_browser(self.pw, self.args, self.profile_dir, port)
+		self.context.on('close', lambda *_: setattr(self, 'closed', True))
+		STATE.update(pw=self.pw, cdp_url=f'http://127.0.0.1:{port}', cdp_browser=None)
+		self.browser = Browser(cdp_url=STATE['cdp_url'], keep_alive=True)  # one browser across the agents
+
+	async def alive(self) -> bool:
+		if self.context is None or self.closed:
+			return False
+		try:
+			await asyncio.to_thread(urllib.request.urlopen, STATE['cdp_url'] + '/json/version', None, 3)
+			return True
+		except (urllib.error.URLError, OSError):
+			return False
+
+	async def _stop_browser(self):
+		if self.browser is not None:
+			try:
+				await self.browser.stop()
+			except Exception as e:  # noqa: BLE001
+				log.debug('browser-use stop: %s', e)
+			self.browser = None
+		if STATE.get('cdp_browser') is not None:
+			try:
+				await STATE['cdp_browser'].close()  # only disconnects
+			except Exception:  # noqa: BLE001
+				pass
+			STATE['cdp_browser'] = None
+		if self.context is not None:
+			try:
+				await self.context.close()  # this closes the Chromium we launched
+			except Exception:  # noqa: BLE001
+				pass
+			self.context = None
+
+	async def restart(self):
+		await self._stop_browser()
+		for name in ('SingletonLock', 'SingletonSocket', 'SingletonCookie'):  # left behind by a killed Chromium
+			try:
+				os.remove(os.path.join(self.profile_dir, name))
+			except OSError:
+				pass
+		await self.start()
+
+	async def close(self):
+		await self._stop_browser()
+		if self.pw is not None:
+			await self.pw.stop()
+		if self.temp_profile:
+			shutil.rmtree(self.temp_profile, ignore_errors=True)
+		STATE.update(pw=None, cdp_url=None, cdp_browser=None)
+
+
+async def run(args) -> int:
 	urls = read_urls(args.urls)
 	if not urls:
 		log.error('%s has no URLs', args.urls)
@@ -827,27 +1005,26 @@ async def run(args) -> int:
 		os.environ[PROVIDERS[provider][0] if provider in PROVIDERS else 'OPENAI_API_KEY'] = args.api_key
 	log.info('LLM %s; %d URL(s) from %s', llm, len(urls), args.urls)
 
-	temp_profile = None
-	profile_dir = args.profile_dir
-	if not profile_dir:
-		temp_profile = profile_dir = tempfile.mkdtemp(prefix='magento-agent-profile-')
-	port = args.cdp_port or free_port()
 	records: list[dict] = []
 	meta = {'started_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'llm': llm, 'urls_file': str(args.urls)}
-
-	pw = await async_playwright().start()
-	context = browser = None
+	session = BrowserSession(args)
 	try:
-		context = await launch_browser(pw, args, profile_dir, port)
-		STATE.update(pw=pw, cdp_url=f'http://127.0.0.1:{port}')
-		browser = Browser(cdp_url=STATE['cdp_url'], keep_alive=True)  # one browser across the agents
+		await session.start()
 		tools = make_tools()
 		for i, url in enumerate(urls, 1):
+			if not await session.alive():
+				# The window was closed or Chromium died: a fresh one (same profile) for the remaining URLs.
+				log.warning('[%d] the browser is gone; launching it again', i)
+				await session.restart()
 			try:
-				record = await process_url(i, url, context, browser, tools, llm, args)
+				record = await process_url(i, url, session.context, session.browser, tools, llm, args)
 			except Exception as e:  # noqa: BLE001
-				log.exception('[%d] %s crashed', i, url)
-				record = {'index': i, 'url': url, 'status': 'error', 'error': f'{type(e).__name__}: {e}',
+				gone = not await session.alive()
+				log.error('[%d] %s failed: %s', i, url, 'the browser was closed' if gone else e,
+						  exc_info=not gone)
+				record = {'index': i, 'url': url, 'status': 'browser_closed' if gone else 'error',
+						  'error': ('the browser was closed or crashed during this URL' if gone
+									else f'{type(e).__name__}: {e}'),
 						  'platform': None, 'cloudflare': False, 'agent_success': None, 'final_result': None,
 						  'cart': None, 'screenshot': None}
 			records.append(record)
@@ -856,25 +1033,7 @@ async def run(args) -> int:
 				log.info('--stop-on-success: verified cart on %s, stopping', url)
 				break
 	finally:
-		if browser is not None:
-			try:
-				await browser.stop()
-			except Exception as e:  # noqa: BLE001
-				log.debug('browser-use stop: %s', e)
-		if STATE.get('cdp_browser') is not None:
-			try:
-				await STATE['cdp_browser'].close()  # only disconnects
-			except Exception:  # noqa: BLE001
-				pass
-		if context is not None:
-			try:
-				await context.close()  # this closes the Chromium we launched
-			except Exception:  # noqa: BLE001
-				pass
-		await pw.stop()
-		if temp_profile:
-			shutil.rmtree(temp_profile, ignore_errors=True)
-		STATE.update(pw=None, cdp_url=None, cdp_browser=None)
+		await session.close()
 
 	meta['finished_at'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
 	write_results(args.output, records, meta)
